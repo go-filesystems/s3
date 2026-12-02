@@ -28,7 +28,7 @@ module github.com/go-filesystems/s3
 go 1.27.4
 
 require (
-	github.com/go-filesystems/fat32 v0.13.1
+	github.com/go-filesystems/fat32 v0.15.0
 	github.com/go-filesystems/interface v0.6.0
 	github.com/go-filesystems/osfs v0.4.0
 	github.com/go-volumes/s3 v0.2.2
