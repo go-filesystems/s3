@@ -124,7 +124,9 @@ func (s store) list(bkt, prefix, delimiter string, from listPos, max int) (listR
 }
 
 func (s store) modTimeOf(p string) time.Time {
-	// On an error st is nil, and modTimeFrom answers the epoch for it.
+	// Contract relied on: a filesystem.Filesystem returns an untyped nil Stat
+	// together with an error (every driver of this organisation does), and
+	// modTimeFrom answers the epoch for nil.
 	st, _ := s.fsys.Stat(p)
 	return modTimeFrom(st)
 }

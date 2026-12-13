@@ -168,12 +168,26 @@ func (w *walker) dir(rel string) error {
 		}
 		items = append(items, it)
 	}
-	w.work += len(items)
 	sort.Slice(items, func(i, j int) bool { return items[i].stem < items[j].stem })
 
 	for _, it := range items {
 		if w.stop || w.pruned {
 			return nil
+		}
+		// Every key from here on, in this directory and in the ones still
+		// to be walked, sorts after the prefix range: nothing is left to find.
+		if w.prefix != "" && it.stem > w.prefix && !strings.HasPrefix(it.stem, w.prefix) {
+			w.stop = true
+			return nil
+		}
+		// Work is charged as entries are consumed, not when the directory is
+		// read: the read is paid once per request whatever the page holds, and
+		// charging it up front ended every page after its first key.
+		// Entries at or before the resume position are read again but are not
+		// work this page has to account for, or the Nth page would spend its
+		// budget skipping what the previous pages returned.
+		if (it.dir && !w.from.skipsTree(it.stem)) || (!it.dir && !w.from.skips(it.o.key)) {
+			w.work++
 		}
 		// Budget spent, and the position has moved since the request began,
 		// so resuming from it makes progress.
