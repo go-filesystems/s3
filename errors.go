@@ -105,9 +105,7 @@ func requestID(r *http.Request) string {
 	// ⛔ It read a context value nothing ever set, so every error said
 	// "%!x(<nil>)". One random id per answer is what a client quotes back.
 	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return ""
-	}
+	_, _ = rand.Read(b[:]) // crypto/rand.Read does not return an error since Go 1.24
 	return fmt.Sprintf("%016x", b)
 }
 

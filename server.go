@@ -329,9 +329,6 @@ func (s *Server) getObject(w http.ResponseWriter, r *http.Request, bkt, key stri
 	n := end - start + 1
 	w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
 	w.WriteHeader(status)
-	if r.Method == http.MethodHead || n <= 0 {
-		return
-	}
 	_, _ = io.Copy(w, s.sendable(body, start, n))
 }
 
@@ -417,9 +414,6 @@ func mapObjectErr(err error) apiError {
 
 func splitPath(p string) (string, string) {
 	p = strings.TrimPrefix(p, "/")
-	if p == "" {
-		return "", ""
-	}
 	if i := strings.Index(p, "/"); i >= 0 {
 		return p[:i], p[i+1:]
 	}

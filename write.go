@@ -117,17 +117,18 @@ func readBody(r *http.Request, limit int64) ([]byte, apiError) {
 			want = unsignedPayload
 		}
 	}
-	body := make([]byte, r.ContentLength)
-	if _, err := io.ReadFull(http.MaxBytesReader(nil, r.Body, limit), body); err != nil {
+	// The buffer grows with what actually arrives: the claimed length is the
+	// client's word and never sizes an allocation.
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, limit))
+	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			return nil, errEntityTooLarge
 		}
 		return nil, errIncompleteBody
 	}
-	// Longer than it said: one more byte is a framing error, not a longer file.
-	var extra [1]byte
-	if n, _ := r.Body.Read(extra[:]); n > 0 {
+	// Shorter or longer than it said is a framing error, not another file.
+	if int64(len(body)) != r.ContentLength {
 		return nil, errIncompleteBody
 	}
 	if want != unsignedPayload {

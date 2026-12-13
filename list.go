@@ -79,9 +79,9 @@ func encodeToken(p listPos) string {
 // decodeToken is the inverse, refusing anything that is not a token this
 // server could have made.
 func decodeToken(tok string) (listPos, bool) {
-	if len(tok) == 0 || len(tok) > maxTokenBytes {
-		return listPos{}, false
-	}
+	// The bound is on the DECODED length below: a token longer than
+	// maxTokenBytes cannot decode to fewer than maxKeyBytes+2 bytes, and an
+	// empty one decodes to nothing.
 	b, err := base64.RawURLEncoding.DecodeString(tok)
 	if err != nil || len(b) == 0 || len(b) > maxKeyBytes+1 {
 		return listPos{}, false
@@ -175,11 +175,6 @@ func (w *walker) dir(rel string) error {
 		if w.stop || w.pruned {
 			return nil
 		}
-		// Past the prefix range: nothing later can match either.
-		if !strings.HasPrefix(it.stem, w.prefix) && !strings.HasPrefix(w.prefix, it.stem) && it.stem > w.prefix {
-			w.stop = true
-			return nil
-		}
 		// Budget spent, and the position has moved since the request began,
 		// so resuming from it makes progress.
 		if w.work > maxListWork && w.pos != w.from {
@@ -236,9 +231,6 @@ func (w *walker) markDone(stem string) {
 func (w *walker) file(o object) {
 	key := o.key
 	if w.from.skips(key) {
-		return
-	}
-	if w.pos.set && w.pos.group && strings.HasPrefix(key, w.pos.lb) {
 		return
 	}
 	if !strings.HasPrefix(key, w.prefix) {

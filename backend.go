@@ -124,10 +124,8 @@ func (s store) list(bkt, prefix, delimiter string, from listPos, max int) (listR
 }
 
 func (s store) modTimeOf(p string) time.Time {
-	st, err := s.fsys.Stat(p)
-	if err != nil {
-		return time.Unix(0, 0).UTC()
-	}
+	// On an error st is nil, and modTimeFrom answers the epoch for it.
+	st, _ := s.fsys.Stat(p)
 	return modTimeFrom(st)
 }
 
