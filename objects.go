@@ -45,11 +45,24 @@ type etagCache struct {
 	mu    sync.Mutex
 	m     map[string]etagEntry
 	order []string // insertion order, for eviction
+	sem   chan struct{}
 }
 
 const etagCacheSize = 4096
 
-func newETagCache() *etagCache { return &etagCache{m: map[string]etagEntry{}} }
+const hashSlots = 4
+
+func newETagCache() *etagCache {
+	return &etagCache{m: map[string]etagEntry{}, sem: make(chan struct{}, hashSlots)}
+}
+
+// peek is get without computing anything, for a listing.
+func (c *etagCache) peek(p string, size int64, mod time.Time) string {
+	if e, ok := c.get(p, size, mod); ok && e.hashed {
+		return e.etag
+	}
+	return ""
+}
 
 func (c *etagCache) get(p string, size int64, mod time.Time) (etagEntry, bool) {
 	c.mu.Lock()
@@ -59,6 +72,15 @@ func (c *etagCache) get(p string, size int64, mod time.Time) (etagEntry, bool) {
 		return etagEntry{}, false
 	}
 	return e, true
+}
+
+// drop forgets one path. The cache is keyed by size and modification time, but
+// a FAT timestamp has a two-second resolution: an overwrite of the same length
+// within it would keep the old ETag.
+func (c *etagCache) drop(p string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.m, p) // the stale name left in order is evicted in its turn
 }
 
 func (c *etagCache) put(p string, e etagEntry) {
@@ -86,6 +108,11 @@ func (s store) etagFor(p string, size int64, mod time.Time, max int64) (string, 
 		sum := md5.Sum([]byte(p + "\x00" + strconv.FormatInt(size, 10) + "\x00" + mod.UTC().Format(time.RFC3339Nano)))
 		etag = `"` + hex.EncodeToString(sum[:]) + `-1"`
 	} else {
+		// ⛔ At most hashSlots objects are hashed at once: an unauthenticated-
+		// cost amplifier otherwise (audit S3-3), since each HEAD of an unseen
+		// object reads up to max bytes.
+		s.etags.sem <- struct{}{}
+		defer func() { <-s.etags.sem }()
 		r, done, err := s.open(p, max)
 		if err != nil {
 			return "", false

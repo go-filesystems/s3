@@ -31,8 +31,31 @@ believe. A **file** at the root is not a bucket and is not reachable at all.
 ## What is here
 
 `ListBuckets`, `HeadBucket`, `ListObjectsV2` (prefix, delimiter, max-keys,
-continuation), `HeadObject`, `GetObject` with `Range`. Authenticated with AWS
-Signature Version 4, header or presigned.
+continuation, start-after), `HeadObject`, `GetObject` with `Range`, and, when
+`ReadOnly` is false, `PutObject`, `DeleteObject`, `DeleteObjects`,
+`CreateBucket` and `DeleteBucket`. Authenticated with AWS Signature Version 4,
+header or presigned; the credential scope must name service `s3`, the signing
+day and, when `Server.Region` is set, that region.
+
+- **Writes are bounded.** The body must declare its length (chunked: 411), is
+  held in memory and is refused above `MaxPutBytes` (64 MiB, 413) from the
+  header alone; at most `MaxConcurrentPuts` (4) run at once, then 503
+  `SlowDown`. `x-amz-content-sha256` and `Content-MD5` are verified; `aws-chunked`
+  payloads are `NotImplemented`. Keys are validated (1024 bytes of UTF-8, no
+  control characters, backslash, `.` or `..` segment). A write is **not
+  atomic**: a crash can leave a partial object.
+- **Listing is paged and bounded.** `max-keys` is capped at 1000, the walk is
+  lazy and key-ordered, and each request does a bounded amount of directory
+  work: it may return a short, truncated page with a continuation token, which a
+  client must follow. A page ending on a common prefix has a token too (#22).
+  The token is unauthenticated: forging one only starts a listing elsewhere.
+  Listings show cached ETags only and never hash file contents.
+- **Responses carry** `X-Content-Type-Options: nosniff` and a sandboxing
+  `Content-Security-Policy`; a 416 no longer keeps the object's `Content-Length`
+  (#21).
+- **Stated limits:** any valid access key authorises every bucket (no per-key
+  allow-list), and path containment is lexical, so a symbolic link inside the
+  exported filesystem is followed if the driver supports them.
 
 - **An unknown access key is answered as a wrong signature**
   (`SignatureDoesNotMatch`), through the same checks in the same order, an
@@ -45,12 +68,13 @@ Signature Version 4, header or presigned.
 
 **Exports are read-only by default**, following the rest of the family. Most of
 what this is pointed at is a forensic or build artefact, and an accidental
-write to one is unrecoverable.
+write to one is unrecoverable. Every mutating request is refused with 403
+before any lookup while `ReadOnly` is true.
 
 ## What is refused by name
 
-Multipart upload, versioning, ACLs, policies, lifecycle rules, replication and
-tagging. A `Filesystem` has nowhere to keep any of them, and answering *yes* to
+Multipart upload, CopyObject, versioning, ACLs, policies, lifecycle rules,
+replication and tagging. A `Filesystem` has nowhere to keep any of them, and answering *yes* to
 a policy nobody enforces is worse than answering *no*. A client that asks gets
 `NotImplemented`, which is what makes it fall back to a single `PUT`.
 

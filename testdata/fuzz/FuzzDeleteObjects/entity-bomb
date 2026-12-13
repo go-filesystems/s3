@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("<!DOCTYPE d [<!ENTITY a \"aaaa\">]><Delete><Object><Key>&a;&a;&a;</Key></Object></Delete>")

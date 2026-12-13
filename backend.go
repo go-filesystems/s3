@@ -118,84 +118,9 @@ func (s store) get(bkt, key string, max int64) (io.ReaderAt, func(), object, err
 // client that passes one and gets "/" behaviour sees a flat listing where it
 // expected groups. The walk is therefore over full keys, with grouping applied
 // afterwards -- which is also what makes an arbitrary delimiter work at all.
-func (s store) list(bkt, prefix, delimiter, after string, max int) ([]object, []string, bool, error) {
-	var keys []object
-	if err := s.walk(bkt, "", &keys); err != nil {
-		return nil, nil, false, err
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i].key < keys[j].key })
-
-	var (
-		contents []object
-		prefixes []string
-		seen     = map[string]bool{}
-		trunc    bool
-	)
-	for _, o := range keys {
-		if !strings.HasPrefix(o.key, prefix) {
-			continue
-		}
-		if after != "" && o.key <= after {
-			continue
-		}
-		if delimiter != "" {
-			rest := o.key[len(prefix):]
-			if i := strings.Index(rest, delimiter); i >= 0 {
-				cp := prefix + rest[:i+len(delimiter)]
-				if !seen[cp] {
-					seen[cp] = true
-					if len(contents)+len(prefixes) >= max {
-						trunc = true
-						break
-					}
-					prefixes = append(prefixes, cp)
-				}
-				continue
-			}
-		}
-		if len(contents)+len(prefixes) >= max {
-			trunc = true
-			break
-		}
-		contents = append(contents, o)
-	}
-	return contents, prefixes, trunc, nil
-}
-
-// walk collects every file under a bucket, depth first.
-func (s store) walk(bkt, rel string, out *[]object) error {
-	dir := objectPath(bkt, rel)
-	entries, err := s.fsys.ListDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if name == "." || name == ".." {
-			continue
-		}
-		child := name
-		if rel != "" {
-			child = rel + "/" + name
-		}
-		if s.isDirPath(objectPath(bkt, child)) {
-			if err := s.walk(bkt, child, out); err != nil {
-				return err
-			}
-			continue
-		}
-		p := objectPath(bkt, child)
-		st, err := s.fsys.Stat(p)
-		if err != nil {
-			continue // a file that vanished between the listing and the stat
-		}
-		*out = append(*out, object{
-			key:     child,
-			size:    int64(st.Size()),
-			modTime: s.modTimeOf(p),
-		})
-	}
-	return nil
+func (s store) list(bkt, prefix, delimiter string, from listPos, max int) (listResult, error) {
+	w := &walker{s: s, bkt: bkt, prefix: prefix, delim: delimiter, from: from, max: max}
+	return w.run()
 }
 
 func (s store) modTimeOf(p string) time.Time {
@@ -203,6 +128,10 @@ func (s store) modTimeOf(p string) time.Time {
 	if err != nil {
 		return time.Unix(0, 0).UTC()
 	}
+	return modTimeFrom(st)
+}
+
+func modTimeFrom(st filesystem.Stat) time.Time {
 	if m, ok := st.(interface{ ModTime() time.Time }); ok {
 		return m.ModTime().UTC()
 	}
@@ -244,6 +173,9 @@ func (s store) isDirPath(p string) bool {
 // with the bucket is what makes the check unfoolable by encoding: whatever the
 // client wrote, the cleaned path either is inside the bucket or it is not.
 func objectPath(bkt, key string) string {
+	if strings.ContainsRune(key, 0) || strings.ContainsRune(bkt, 0) {
+		return "\x00invalid"
+	}
 	p := path.Clean("/" + bkt + "/" + key)
 	base := "/" + bkt
 	if p != base && !strings.HasPrefix(p, base+"/") {
@@ -260,10 +192,83 @@ func validBucket(name string) bool {
 	return !strings.ContainsAny(name, "/\\\x00")
 }
 
+// put writes one object, creating the directories its key implies. A key that
+// is a directory, or one of whose parents is a file, is refused rather than
+// replaced: S3 has no directories, and silently deleting a tree to store a
+// file under its name would be data loss on a typo. The caller holds the write
+// lock. The write is not atomic: the Filesystem interface has no rename-over.
+func (s store) put(bkt, key string, body []byte) error {
+	p := objectPath(bkt, key)
+	if p == "\x00invalid" {
+		return errNoSuchKeyErr
+	}
+	segs := strings.Split(key, "/")
+	cur := "/" + bkt
+	for _, seg := range segs[:len(segs)-1] {
+		cur += "/" + seg
+		st, err := s.fsys.Stat(cur)
+		switch {
+		case err == nil && isDirMode(st.Mode()):
+		case err == nil:
+			return errKeyIsPrefixErr
+		case !notExist(err):
+			return err
+		default:
+			if err := s.fsys.MkDir(cur, 0o755); err != nil {
+				return err
+			}
+		}
+	}
+	if st, err := s.fsys.Stat(p); err == nil && isDirMode(st.Mode()) {
+		return errKeyIsPrefixErr
+	}
+	return s.fsys.WriteFile(p, body, 0o644)
+}
+
+// remove deletes one object, and the directories that its removal leaves
+// empty, up to but not including the bucket. A missing key is not an error.
+func (s store) remove(bkt, key string) error {
+	p := objectPath(bkt, key)
+	if p == "\x00invalid" {
+		return nil
+	}
+	st, err := s.fsys.Stat(p)
+	if err != nil {
+		if notExist(err) {
+			return nil
+		}
+		return err
+	}
+	if isDirMode(st.Mode()) {
+		return nil // a prefix is not an object
+	}
+	if err := s.fsys.DeleteFile(p); err != nil {
+		return err
+	}
+	s.etags.drop(p)
+	for dir := path.Dir(p); dir != "/"+bkt && dir != "/" && dir != "."; dir = path.Dir(dir) {
+		entries, err := s.fsys.ListDir(dir)
+		if err != nil {
+			break
+		}
+		empty := true
+		for _, e := range entries {
+			if n := e.Name(); n != "." && n != ".." {
+				empty = false
+			}
+		}
+		if !empty || s.fsys.DeleteDir(dir) != nil {
+			break
+		}
+	}
+	return nil
+}
+
 // Sentinels the handlers translate into apiErrors.
 var (
-	errNoSuchKeyErr = errors.New("s3: no such key")
-	errTooLargeErr  = errors.New("s3: object larger than this server serves")
+	errKeyIsPrefixErr = errors.New("s3: key collides with a prefix")
+	errNoSuchKeyErr   = errors.New("s3: no such key")
+	errTooLargeErr    = errors.New("s3: object larger than this server serves")
 )
 
 // notExist reports the errors a driver uses for "it is not there".

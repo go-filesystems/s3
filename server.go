@@ -48,6 +48,19 @@ type Server struct {
 	// with Opener is streamed whatever the size. 0 takes the default.
 	MaxObjectBytes int64
 
+	// MaxPutBytes is the largest body PutObject accepts, 0 for the default (64
+	// MiB). The body is held in memory -- the Filesystem interface has no
+	// streaming write -- so the peak is MaxConcurrentPuts * MaxPutBytes.
+	MaxPutBytes int64
+
+	// MaxConcurrentPuts bounds the uploads in flight, 0 for the default (4);
+	// the next is refused with SlowDown rather than queued.
+	MaxConcurrentPuts int
+
+	slotsOnce sync.Once
+	putSlots  chan struct{}
+	wmu       sync.Mutex // serialises every mutation: directories are created check-then-act
+
 	// ClockSkew is how far a signed request may be from this server's clock.
 	// 0 takes the default. It is replay protection, not a courtesy.
 	ClockSkew time.Duration
@@ -138,6 +151,16 @@ func (s *Server) listBuckets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) bucketOp(w http.ResponseWriter, r *http.Request, bkt string) {
+	mutating := r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodPost
+	// ⛔ ReadOnly is answered first, before the bucket is even looked up.
+	if mutating && !s.writable(w, r) {
+		return
+	}
+	if r.Method == http.MethodPut {
+		// Creating a bucket is creating a top-level directory.
+		s.createBucket(w, r, bkt)
+		return
+	}
 	if !s.store.hasBucket(bkt) {
 		writeError(w, r, errNoSuchBucket)
 		return
@@ -147,10 +170,14 @@ func (s *Server) bucketOp(w http.ResponseWriter, r *http.Request, bkt string) {
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet:
 		s.listObjects(w, r, bkt)
-	case http.MethodPut, http.MethodDelete, http.MethodPost:
-		// Creating and deleting buckets means creating and deleting top-level
-		// directories, which is a write.
-		writeError(w, r, errReadOnly)
+	case http.MethodDelete:
+		s.deleteBucket(w, r, bkt)
+	case http.MethodPost:
+		if _, ok := r.URL.Query()["delete"]; ok && allowedQuery(r.URL.Query(), "delete") {
+			s.deleteObjects(w, r, bkt)
+			return
+		}
+		writeError(w, r, errNotImplemented)
 	default:
 		writeError(w, r, errNotImplemented)
 	}
@@ -166,42 +193,83 @@ func (s *Server) listObjects(w http.ResponseWriter, r *http.Request, bkt string)
 		writeError(w, r, errNotImplemented)
 		return
 	}
-	max := 1000
+	// ⛔ A sub-resource (?location, ?uploads, ?acl, ...) is not a listing, and
+	// answering it as one hands a client a body it cannot parse.
+	if !allowedQuery(q, "list-type", "max-keys", "continuation-token", "start-after",
+		"prefix", "delimiter", "encoding-type", "fetch-owner") {
+		writeError(w, r, errNotImplemented)
+		return
+	}
+	max := maxKeysCap
 	if v := q.Get("max-keys"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n < max {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			writeError(w, r, errInvalidArgument)
+			return
+		}
+		if n < max {
 			max = n
 		}
 	}
-	after := q.Get("continuation-token")
-	if after == "" {
-		after = q.Get("start-after")
+	enc := q.Get("encoding-type")
+	if enc != "" && enc != "url" {
+		writeError(w, r, errInvalidArgument)
+		return
 	}
-	contents, prefixes, trunc, err := s.store.list(bkt, q.Get("prefix"), q.Get("delimiter"), after, max)
+	prefix, delim, startAfter := q.Get("prefix"), q.Get("delimiter"), q.Get("start-after")
+	if len(prefix) > maxKeyBytes || len(delim) > maxKeyBytes || len(startAfter) > maxKeyBytes {
+		writeError(w, r, errInvalidArgument)
+		return
+	}
+	var from listPos
+	if tok := q.Get("continuation-token"); tok != "" {
+		var ok bool
+		if from, ok = decodeToken(tok); !ok {
+			writeError(w, r, errInvalidToken)
+			return
+		}
+	} else if startAfter != "" {
+		from = listPos{lb: startAfter, set: true}
+	}
+	res, err := s.store.list(bkt, prefix, delim, from, max)
 	if err != nil {
 		writeError(w, r, errorFor(err, errInternal))
 		return
 	}
-	out := listBucketResult{
-		NS: s3NS, Name: bkt, Prefix: q.Get("prefix"), Delimiter: q.Get("delimiter"),
-		MaxKeys: max, IsTruncated: trunc, ContinuationToken: q.Get("continuation-token"),
-		KeyCount: len(contents) + len(prefixes),
+	esc := func(v string) string { return v }
+	if enc == "url" {
+		esc = urlEncode
 	}
-	for _, o := range contents {
+	out := listBucketResult{
+		NS: s3NS, Name: bkt, Prefix: esc(prefix), Delimiter: esc(delim), StartAfter: esc(startAfter),
+		MaxKeys: max, IsTruncated: res.trunc, ContinuationToken: q.Get("continuation-token"),
+		KeyCount: len(res.contents) + len(res.prefixes), EncodingType: enc,
+	}
+	for _, o := range res.contents {
+		// The ETag is the cached one, never computed here: hashing every
+		// object of a page is the cost audit S3-3 found. A HEAD or GET has it.
+		etag := s.store.etags.peek(objectPath(bkt, o.key), o.size, o.modTime)
 		out.Contents = append(out.Contents, objectX{
-			Key: o.key, LastModified: s3Time(o.modTime), ETag: o.etag,
+			Key: esc(o.key), LastModified: s3Time(o.modTime), ETag: etag,
 			Size: o.size, StorageClass: "STANDARD",
 		})
 	}
-	for _, p := range prefixes {
-		out.CommonPrefixes = append(out.CommonPrefixes, prefixX{Prefix: p})
+	for _, p := range res.prefixes {
+		out.CommonPrefixes = append(out.CommonPrefixes, prefixX{Prefix: esc(p)})
 	}
-	if trunc && len(contents) > 0 {
-		out.NextContinuationToken = contents[len(contents)-1].key
+	// ⛔ A token whenever the page is truncated, whatever it ends on. It used
+	// to be set only when the page held an object, so a page that ended on a
+	// common prefix could not be continued and the rest was lost (#22).
+	if res.trunc {
+		out.NextContinuationToken = encodeToken(res.next)
 	}
 	writeXML(w, r, http.StatusOK, out)
 }
 
 func (s *Server) objectOp(w http.ResponseWriter, r *http.Request, bkt, key string) {
+	if (r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodPost) && !s.writable(w, r) {
+		return
+	}
 	if !s.store.hasBucket(bkt) {
 		writeError(w, r, errNoSuchBucket)
 		return
@@ -217,9 +285,13 @@ func (s *Server) objectOp(w http.ResponseWriter, r *http.Request, bkt, key strin
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet:
 		s.getObject(w, r, bkt, key)
-	case http.MethodPut, http.MethodDelete, http.MethodPost:
-		writeError(w, r, errReadOnly)
+	case http.MethodPut:
+		s.putObject(w, r, bkt, key)
+	case http.MethodDelete:
+		s.deleteObject(w, r, bkt, key)
 	default:
+		// POST on an object is multipart (?uploads, ?uploadId) or select:
+		// not implemented, see the package doc.
 		writeError(w, r, errNotImplemented)
 	}
 }
@@ -243,6 +315,10 @@ func (s *Server) getObject(w http.ResponseWriter, r *http.Request, bkt, key stri
 			// cannot tell "you asked past the end" from "the server is
 			// confused", and retries the same request.
 			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(o.size, 10))
+			// The object's headers promised its whole length; the body is
+			// now a short XML error (#21).
+			w.Header().Del("Content-Length")
+			w.Header().Del("ETag")
 			writeError(w, r, errInvalidRange)
 			return
 		}
@@ -276,6 +352,10 @@ func setObjectHeaders(w http.ResponseWriter, o object) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Last-Modified", o.modTime.UTC().Format(http.TimeFormat))
 	w.Header().Set("Accept-Ranges", "bytes")
+	// ⛔ The bytes are whatever a writer stored under this key; a browser must
+	// not sniff them into HTML and run them in this origin (audit S3-6).
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	if o.etag != "" {
 		w.Header().Set("ETag", o.etag)
 	}

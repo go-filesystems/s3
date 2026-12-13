@@ -98,10 +98,25 @@ func (s *Server) authorizeHeader(r *http.Request) (string, apiError) {
 		AccessKeyID: scope.accessKeyID, SecretAccessKey: secret,
 	})
 	got := signer.SignRaw(probe, payload, t)
-	if !hmac.Equal([]byte(got.Signature), []byte(claimed)) || !known {
+	if !hmac.Equal([]byte(got.Signature), []byte(claimed)) || !known || !s.scopeOK(scope, t) {
 		return "", errSignatureFailed
 	}
 	return scope.accessKeyID, apiError{}
+}
+
+// scopeOK checks the credential scope AFTER the signature, and answers with
+// the same error, so a wrong scope is not distinguishable from a wrong secret.
+// Without it the region, the service and the date were signed but never
+// compared with anything: a signature minted for another service, region or
+// day was honoured (audit S3-2).
+func (s *Server) scopeOK(sc credentialScope, t time.Time) bool {
+	if sc.service != "s3" {
+		return false
+	}
+	if s.Region != "" && sc.region != s.Region {
+		return false
+	}
+	return sc.date == t.UTC().Format("20060102")
 }
 
 // authorizePresigned checks a URL that carries its own signature, which is
@@ -149,7 +164,7 @@ func (s *Server) authorizePresigned(r *http.Request, q url.Values) (string, apiE
 		AccessKeyID: scope.accessKeyID, SecretAccessKey: secret,
 	})
 	got := signer.SignRaw(probe, "UNSIGNED-PAYLOAD", t)
-	if !hmac.Equal([]byte(got.Signature), []byte(claimed)) || !known {
+	if !hmac.Equal([]byte(got.Signature), []byte(claimed)) || !known || !s.scopeOK(scope, t) {
 		return "", errSignatureFailed
 	}
 	return scope.accessKeyID, apiError{}

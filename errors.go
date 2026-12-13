@@ -42,6 +42,18 @@ var (
 	errMissingSignature = apiError{"AccessDenied", http.StatusForbidden, "the request was not signed"}
 	errExpired          = apiError{"AccessDenied", http.StatusForbidden, "the request signature has expired"}
 	errReadOnly         = apiError{"AccessDenied", http.StatusForbidden, "this export is read-only"}
+
+	errInvalidArgument = apiError{"InvalidArgument", http.StatusBadRequest, "an argument of the request is not valid"}
+	errInvalidKey      = apiError{"InvalidArgument", http.StatusBadRequest, "the object key is not valid"}
+	errKeyIsPrefix     = apiError{"InvalidRequest", http.StatusConflict, "the key collides with a prefix of existing objects"}
+	errMissingLength   = apiError{"MissingContentLength", http.StatusLengthRequired, "the request needs a Content-Length"}
+	errIncompleteBody  = apiError{"IncompleteBody", http.StatusBadRequest, "the body is shorter than its Content-Length"}
+	errBadDigest       = apiError{"BadDigest", http.StatusBadRequest, "the Content-MD5 does not match the body"}
+	errInvalidDigest   = apiError{"InvalidDigest", http.StatusBadRequest, "the Content-MD5 is not a base64 MD5"}
+	errContentSHA      = apiError{"XAmzContentSHA256Mismatch", http.StatusBadRequest, "x-amz-content-sha256 does not match the body"}
+	errMalformedXML    = apiError{"MalformedXML", http.StatusBadRequest, "the XML body is not well formed or exceeds a limit"}
+	errSlowDown        = apiError{"SlowDown", http.StatusServiceUnavailable, "too many writes in flight, retry"}
+	errInvalidToken    = apiError{"InvalidArgument", http.StatusBadRequest, "the continuation token is not valid"}
 )
 
 // errorFor maps a driver's error onto the code a client acts on.
