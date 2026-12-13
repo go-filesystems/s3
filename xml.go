@@ -48,6 +48,7 @@ type listBucketResult struct {
 	MaxKeys               int       `xml:"MaxKeys"`
 	KeyCount              int       `xml:"KeyCount"`
 	IsTruncated           bool      `xml:"IsTruncated"`
+	StartAfter            string    `xml:"StartAfter,omitempty"`
 	ContinuationToken     string    `xml:"ContinuationToken,omitempty"`
 	NextContinuationToken string    `xml:"NextContinuationToken,omitempty"`
 	Contents              []objectX `xml:"Contents"`

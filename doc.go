@@ -37,20 +37,60 @@
 // prefix, delimiter, max-keys and continuation), HeadObject, GetObject with
 // Range, PutObject, DeleteObject and DeleteObjects.
 //
+// Writes (PutObject, DeleteObject, DeleteObjects, CreateBucket, DeleteBucket)
+// are answered only when [Server.ReadOnly] is false; with the default, every
+// mutating request is refused with 403 before any lookup, so a read-only
+// export cannot be probed through them either. A write has these limits:
+//
+//   - the body must declare its length (no chunked transfer: 411) and is held
+//     in memory, so it is refused above [Server.MaxPutBytes] (default 64 MiB,
+//     413) from the header alone, before a byte is read;
+//   - at most [Server.MaxConcurrentPuts] uploads run at once (default 4); the
+//     next one gets 503 SlowDown;
+//   - x-amz-content-sha256 and Content-MD5 are verified; aws-chunked
+//     (STREAMING-*) payloads are NotImplemented;
+//   - keys are validated: 1024 bytes of UTF-8, no control characters, no
+//     backslash, no empty, "." or ".." segment;
+//   - the write is NOT atomic: a crash can leave a partial object, because a
+//     Filesystem offers no rename-over. Writes are serialised.
+//
 // Multipart upload is NOT here: it is a session across requests with its own
 // storage of parts, and pretending otherwise would make a client's 5 GB upload
 // fail at the end rather than at the start. A client that asks gets
 // NotImplemented, which is what makes it fall back to a single PUT.
 //
-// Nor are versioning, ACLs, policies, lifecycle rules, replication or tagging:
-// a Filesystem has nowhere to keep any of them, and answering "yes" to a
-// policy nobody enforces is worse than answering "no".
+// Nor are versioning, ACLs, policies, lifecycle rules, replication, tagging or
+// CopyObject: a Filesystem has nowhere to keep any of them, and answering
+// "yes" to a policy nobody enforces is worse than answering "no".
 //
-// # Signatures
+// # Listing
+//
+// ListObjectsV2 is paged and bounded: max-keys is capped at 1000, the walk is
+// lazy and key-ordered, prunes by prefix and by position, and stops after a
+// fixed amount of directory work per request, returning a truncated page and a
+// continuation token. A page may therefore hold fewer keys than max-keys while
+// IsTruncated is true; a client must follow the token, as it must with S3. With
+// a "/" delimiter, a directory is counted as one common prefix after reading
+// only as far as its first key. The token is an exclusive lower bound on the
+// key, base64-encoded and NOT authenticated: forging one lets a caller start
+// anywhere in the listing it was already allowed to read, nothing more.
+// ETags in a listing are those already computed; a listing never hashes file
+// contents (HEAD and GET do, at most a few at a time).
+//
+// # Signatures and trust
 //
 // Requests are authenticated with AWS Signature Version 4, header or
-// presigned, which is what every client sends. Exports are READ-ONLY by
-// default, following the rest of the family: most of what this is pointed at
-// is a forensic or build artefact, and an accidental write to one is
-// unrecoverable.
+// presigned, which is what every client sends. The credential scope must name
+// service "s3", the signing day, and, when [Server.Region] is set, that
+// region. Exports are READ-ONLY by default, following the rest of the family:
+// most of what this is pointed at is a forensic or build artefact, and an
+// accidental write to one is unrecoverable.
+//
+// Two limits of the model are deliberate and stated: any valid access key
+// authorises every bucket (there is no per-key bucket allow-list), and path
+// containment is lexical — a key cannot name ".." or a backslash, but a
+// symbolic link inside the exported filesystem is followed by the driver if it
+// supports them. Object responses carry X-Content-Type-Options: nosniff and a
+// sandboxing Content-Security-Policy, since a stored file is served from the
+// API's own origin.
 package s3
